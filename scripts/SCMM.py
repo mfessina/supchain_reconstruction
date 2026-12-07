@@ -1,101 +1,70 @@
 # -*- coding: utf-8 -*-
 """
+Stripe-Corrected Maximum Entropy Model (SCMM).
+
+For every supplier sector, the expected weight between supplier i and customer j is
+
+    w_ij = s_out_i * s_in_j / w_tot
+
+with strengths and total weight w_tot computed on the links of the sector (no fitting needed).
+
+See _common.py for the input format (column roles).
+
 Created on Wed Oct 11 17:18:11 2023
 
 @author: massi
 """
 
-import pandas as pd
+from pathlib import Path
+
 import numpy as np
-import multiprocessing
-from joblib import Parallel, delayed
-import os
-import scipy.sparse as scp
+import polars as pl
 
-# ============================================================================
-# STRIPE CORRECTED MAXIMUM ENTROPY MODEL
-# ============================================================================
+from _common import (SUPPLIER, CUSTOMER, prepare_edgelist, sector_list, strengths_by_sector,
+                     id_column_names, prob_edgelist_path, write_pair_edgelist, run_parallel)
+
+PREFIX = "SCMM_edgelist"
 
 
-def pij(p, edge_df):
+def pij(p, ids_out, s_out, ids_in, s_in, out_dir, id_names):
     """
-    Computes connection probabilities p_ij (weights w_ij) using maximum entropy principle.
-    
-    This function calculates the probability/weight of connection between all pairs of firms
-    within a specific ISIC 4-digit sector using the maximum entropy principle. The weights
-    are computed as the product of incoming and outgoing strengths normalized by total weight,
-    representing the most unbiased distribution given the constraints.
-    
-    Args:
-        p (str or int): ISIC 4-digit code identifying the sector.
-        edge_df (pandas.DataFrame): DataFrame containing network data with columns:
-                                   - 'ISIC_prov': ISIC 4-digit code of supplier firm
-                                   - 'id_inf': ID of the client firm (target)
-                                   - 'id_prov': ID of the supplier firm (source)
-                                   - 'total_tax': weight of the link from 'id_prov' to 'id_inf'
-    
+    Writes the MaxEnt expected weights of all firm pairs of sector p.
+
     Returns:
-        pandas.DataFrame: DataFrame containing the probability/weight edgelist with columns:
-                         'id_prov', 'id_inf', 'w_ij' (connection weights)
+        dict: Sector summary: sector, n_out, n_in, n_pairs, w_tot.
+              Output file: '{out_dir}/SCMM_edgelist_{p}.parquet' with the supplier and
+              customer ID columns and 'w_ij'.
     """
-    
-    temp = edge_df.loc[edge_df['ISIC_prov']==p]
-    s_in = temp.groupby('id_inf')['total_tax'].sum()
-    s_in.index = s_in.index.map(int)
-    s_out = temp.groupby('id_prov')['total_tax'].sum()
-    s_out.index = s_out.index.map(int)
-    w_tot = np.sum(temp['total_tax'].values)
-    
-    a_in = temp['id_inf'].unique().astype(int)
-    a_out = temp['id_prov'].unique().astype(int)
-    mat = np.multiply.outer(s_out[a_out].values,s_in[a_in].values)/w_tot
-    df = pd.DataFrame(mat, index=list(a_out), columns=list(a_in))
-    edge = df.stack().reset_index()
-    edge.columns = ['id_prov','id_inf','w_ij']
-    return edge
+    w_tot = s_out.sum()
+    w_mat = np.multiply.outer(s_out, s_in) / w_tot
+    write_pair_edgelist(prob_edgelist_path(out_dir, PREFIX, p), ids_out, ids_in, id_names, w_ij=w_mat)
+    return {"sector": p, "n_out": s_out.size, "n_in": s_in.size, "n_pairs": w_mat.size, "w_tot": w_tot}
 
 
-# ============================================================================
-# PARALLEL EXECUTION FUNCTIONS
-# ============================================================================
-
-
-def SCMaxEnt(edge_df, products):
+def SCMaxEnt(edge_df, columns, out_dir="SCMM_output", n_jobs=-1):
     """
-    Parallel execution of pij function for standard maximum entropy model.
-    
-    This function parallelizes the computation of connection weights using the maximum
-    entropy principle across all sectors. It calls the pij function for each sector
-    using all available CPU cores to accelerate the computation.
-    
+    Computes the SCMM expected weights for every supplier sector (the distinct codes in the
+    column mapped to 'supplier_sector'), in parallel, and writes one edgelist per sector.
+
     Args:
-        edge_df (pandas.DataFrame): DataFrame containing network data with columns:
-                                   - 'ISIC_prov': ISIC 4-digit code of supplier firm
-                                   - 'id_inf': ID of client firm (target)
-                                   - 'id_prov': ID of supplier firm (source)
-                                   - 'total_tax': weight of the link from 'id_prov' to 'id_inf'
-        products (list): List of ISIC 4-digit codes of sectors to process.
-    
+        edge_df (polars.DataFrame or pandas.DataFrame): Firm-level edgelist, one row per link.
+        columns (dict): Mapping {role: column name in edge_df} for the roles 'supplier',
+                        'customer', 'supplier_sector' and 'weight' (see _common.py).
+        out_dir (str or Path): Output folder, created if needed.
+        n_jobs (int): Number of parallel jobs (-1 = all cores).
+
     Returns:
-        list: List of DataFrames (one per sector), where each DataFrame contains the
-              weighted edgelist with columns: 'id_prov', 'id_inf', 'w_ij'
+        polars.DataFrame: Per-sector summary, also saved as '{out_dir}/SCMM_report.csv'.
     """
-    num_cores = multiprocessing.cpu_count()
-    la = Parallel(n_jobs=num_cores)(delayed(pij)(p,edge_df) for p in products)
-    
-    return la
+    edge_df = prepare_edgelist(edge_df, columns)
+    sectors = sector_list(edge_df)
+    id_names = id_column_names(columns)
+    out_dir = Path(out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
+    out = strengths_by_sector(edge_df, SUPPLIER, sectors)
+    inn = strengths_by_sector(edge_df, CUSTOMER, sectors)
+    rows = run_parallel(pij, ((p, *out[p], *inn[p], out_dir, id_names) for p in sectors), n_jobs)
+    report = pl.DataFrame(rows)
+    report.write_csv(out_dir / "SCMM_report.csv")
+    return report
