@@ -7,9 +7,10 @@ their customers. The probability that supplier i is linked to customer j is
 
     p_ij = z * s_out_i * s_in_j / (1 + z * s_out_i * s_in_j)
 
-with strengths s computed on the links of the layer. z is fitted so that the expected
-number of links equals the observed one, either per sector (mode='sector') or on the
-full network (mode='full'). Ensemble weights are w_ij = s_out_i * s_in_j / (w_tot * p_ij).
+with strengths s computed on the links of the layer, and p_ii = 0 (no self-loops). z is
+fitted so that the expected number of links equals the observed one, either per sector
+(mode='sector') or on the full network (mode='full'). Ensemble weights are
+w_ij = s_out_i * s_in_j / (w_tot * p_ij).
 
 See _common.py for the input format (column roles).
 
@@ -24,7 +25,7 @@ import warnings
 import polars as pl
 
 from _common import (SUPPLIER, CUSTOMER, SUPPLIER_SECTOR, prepare_edgelist, sector_list,
-                     strengths_by_sector, solve_z, link_probabilities, ensemble_weights,
+                     strengths_by_sector, self_pairs, solve_z, link_probabilities, ensemble_weights,
                      id_column_names, prob_edgelist_path, write_pair_edgelist, run_parallel,
                      sample_ensemble)
 
@@ -56,8 +57,9 @@ def pij_sector(p, ids_out, s_out, ids_in, s_in, L, out_dir, id_names, weights):
               Output file: '{out_dir}/SCGM_prob_edgelist_{p}.parquet' with the supplier and
               customer ID columns, 'p_ij' (and 'w_ij').
     """
-    z, info = solve_z([(s_out, s_in)], L)
-    p_mat = link_probabilities(z, s_out, s_in)
+    diag = self_pairs(ids_out, ids_in)
+    z, info = solve_z([(s_out, s_in, diag)], L)
+    p_mat = link_probabilities(z, s_out, s_in, diag)
     columns = {"p_ij": p_mat}
     if weights:
         columns["w_ij"] = ensemble_weights(p_mat, s_out, s_in, s_out.sum())
@@ -72,17 +74,17 @@ def pij_sector(p, ids_out, s_out, ids_in, s_in, L, out_dir, id_names, weights):
 def pij_full(p, ids_out, s_out, ids_in, s_in, L, out_dir, id_names, weights, z):
     """
     Writes the probability edgelist of sector p using the z fitted on the full network.
-    Arguments and output are the same as pij_sector, with z the global parameter.
+    Arguments and output are the same as pij_sector, with z the global parameter. The
+    sector's expected number of links is reported but not fixed: only the total is.
     """
-    p_mat = link_probabilities(z, s_out, s_in)
+    diag = self_pairs(ids_out, ids_in)
+    p_mat = link_probabilities(z, s_out, s_in, diag)
     columns = {"p_ij": p_mat}
     if weights:
         columns["w_ij"] = ensemble_weights(p_mat, s_out, s_in, s_out.sum())
     write_pair_edgelist(prob_edgelist_path(out_dir, PREFIX, p), ids_out, ids_in, id_names, **columns)
-    expected = float(p_mat.sum())
     return {"sector": p, "n_out": s_out.size, "n_in": s_in.size, "z": z,
-            "n_pairs": p_mat.size, "L": L, "expected_L": expected,
-            "rel_err_L": abs(expected - L) / L, "n_evals": 0, "status": "global z"}
+            "n_pairs": p_mat.size - diag[0].size, "L": L, "expected_L": float(p_mat.sum())}
 
 
 # ============================================================================
@@ -114,9 +116,13 @@ def scGM(edge_df, columns, mode="sector", out_dir="SCGM_output", weights=True, n
 
     Returns:
         polars.DataFrame: Fit report, one row per sector, also saved as
-                          '{out_dir}/SCGM_fit_report.csv'. Columns: sector, n_out, n_in, z,
-                          n_pairs, L, expected_L, rel_err_L, n_evals, status
-                          ('solved', 'complete' if p_ij = 1 for all pairs, 'global z').
+                          '{out_dir}/SCGM_fit_report.csv'. Columns:
+                          - mode='sector': sector, n_out, n_in, z, n_pairs, L, expected_L,
+                            rel_err_L, n_evals, status ('solved', or 'complete' if p_ij = 1
+                            for all pairs)
+                          - mode='full': sector, n_out, n_in, z, n_pairs, L, expected_L, plus
+                            the global fit (same on every row): L_total, expected_L_total,
+                            rel_err_L_total, n_evals, status
     """
     if mode not in MODES:
         raise ValueError(f"mode must be one of {MODES}, got {mode!r}")
@@ -130,19 +136,25 @@ def scGM(edge_df, columns, mode="sector", out_dir="SCGM_output", weights=True, n
     if mode == "sector":
         rows = run_parallel(pij_sector, ((p, *inputs[p], out_dir, id_names, weights) for p in sectors),
                             n_jobs)
+        report = pl.DataFrame(rows)
+        if (report["rel_err_L"] > 1e-6).any():
+            warnings.warn("Some sectors have a relative error on L above 1e-6, see SCGM_fit_report.csv")
     else:
-        layers = [(inputs[p][1], inputs[p][3]) for p in sectors]
+        layers = [(inputs[p][1], inputs[p][3], self_pairs(inputs[p][0], inputs[p][2])) for p in sectors]
         L = sum(inputs[p][4] for p in sectors)
         z, info = solve_z(layers, L)
         print(f"Global z = {z:.6e} (expected links {info['expected_L']:.6g} vs observed {L}, "
-              f"{info['n_evals']} evaluations)")
+              f"relative error {info['rel_err_L']:.2e}, {info['n_evals']} evaluations)")
         rows = run_parallel(pij_full, ((p, *inputs[p], out_dir, id_names, weights, z) for p in sectors),
                             n_jobs)
+        report = pl.DataFrame(rows).with_columns(
+            L_total=pl.lit(L), expected_L_total=pl.lit(info["expected_L"]),
+            rel_err_L_total=pl.lit(info["rel_err_L"]), n_evals=pl.lit(info["n_evals"]),
+            status=pl.lit(info["status"]))
+        if info["rel_err_L"] > 1e-6:
+            warnings.warn("The relative error on the total L is above 1e-6, see SCGM_fit_report.csv")
 
-    report = pl.DataFrame(rows)
     report.write_csv(out_dir / "SCGM_fit_report.csv")
-    if mode == "sector" and (report["rel_err_L"] > 1e-6).any():
-        warnings.warn("Some sectors have a relative error on L above 1e-6, see SCGM_fit_report.csv")
     return report
 
 

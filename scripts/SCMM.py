@@ -6,7 +6,8 @@ For every supplier sector, the expected weight between supplier i and customer j
 
     w_ij = s_out_i * s_in_j / w_tot
 
-with strengths and total weight w_tot computed on the links of the sector (no fitting needed).
+with strengths and total weight w_tot computed on the links of the sector (no fitting needed),
+and no self-loops (pairs with i == j are not written).
 
 See _common.py for the input format (column roles).
 
@@ -21,7 +22,8 @@ import numpy as np
 import polars as pl
 
 from _common import (SUPPLIER, CUSTOMER, prepare_edgelist, sector_list, strengths_by_sector,
-                     id_column_names, prob_edgelist_path, write_pair_edgelist, run_parallel)
+                     self_pairs, id_column_names, prob_edgelist_path, write_pair_edgelist,
+                     run_parallel)
 
 PREFIX = "SCMM_edgelist"
 
@@ -38,7 +40,8 @@ def pij(p, ids_out, s_out, ids_in, s_in, out_dir, id_names):
     w_tot = s_out.sum()
     w_mat = np.multiply.outer(s_out, s_in) / w_tot
     write_pair_edgelist(prob_edgelist_path(out_dir, PREFIX, p), ids_out, ids_in, id_names, w_ij=w_mat)
-    return {"sector": p, "n_out": s_out.size, "n_in": s_in.size, "n_pairs": w_mat.size, "w_tot": w_tot}
+    n_pairs = w_mat.size - self_pairs(ids_out, ids_in)[0].size
+    return {"sector": p, "n_out": s_out.size, "n_in": s_in.size, "n_pairs": n_pairs, "w_tot": w_tot}
 
 
 def SCMaxEnt(edge_df, columns, out_dir="SCMM_output", n_jobs=-1):

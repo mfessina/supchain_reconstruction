@@ -74,21 +74,20 @@ def as_polars(edge_df):
     return pl.DataFrame({c: edge_df[c].to_numpy() for c in edge_df.columns})
 
 
-def prepare_edgelist(edge_df, columns, roles=BASE_ROLES, unique_sector_of=()):
+def prepare_edgelist(edge_df, columns, roles=BASE_ROLES):
     """
     Selects the columns playing the given roles, renames them to the role names, casts
     IDs and sector codes to text and validates the result.
 
     Checks: every role is mapped to an existing column, no missing values, strictly
-    positive weights, no duplicated (supplier, customer) pairs, no self-loops, and
-    optionally that every firm belongs to a single sector.
+    positive weights, no duplicated (supplier, customer) pairs, no self-loops, every
+    supplier belongs to a single supplier sector and, if 'customer_sector' is among the
+    roles, every customer belongs to a single customer sector.
 
     Args:
         edge_df (polars.DataFrame or pandas.DataFrame): The edgelist.
         columns (dict): Mapping {role: column name in edge_df}.
         roles (tuple): Roles required by the model.
-        unique_sector_of (tuple): Pairs (firm role, sector role) for which every firm must
-                                  belong to a single sector, e.g. ((CUSTOMER, CUSTOMER_SECTOR),).
 
     Returns:
         polars.DataFrame: Edgelist with one column per role, named after the role.
@@ -118,6 +117,9 @@ def prepare_edgelist(edge_df, columns, roles=BASE_ROLES, unique_sector_of=()):
     n_loops = df.filter(pl.col(SUPPLIER) == pl.col(CUSTOMER)).height
     if n_loops:
         raise ValueError(f"{n_loops} self-loops (supplier == customer) found; remove them first")
+    unique_sector_of = [(SUPPLIER, SUPPLIER_SECTOR)]
+    if CUSTOMER_SECTOR in roles:
+        unique_sector_of.append((CUSTOMER, CUSTOMER_SECTOR))
     for firm_role, sector_role in unique_sector_of:
         n_multi = (df.group_by(firm_role).agg(pl.col(sector_role).n_unique())
                    .filter(pl.col(sector_role) > 1).height)
@@ -158,28 +160,44 @@ def global_strengths(edge_df, firm_role):
 # Z SOLVER
 # ============================================================================
 
+def self_pairs(ids_out, ids_in):
+    """
+    Positions of the self-pairs of a layer, i.e. the (row, column) indices with
+    ids_out[row] == ids_in[col] (a firm that is both a supplier and a customer of the layer).
+
+    Returns:
+        tuple: (rows, cols) numpy integer arrays.
+    """
+    idx = pl.DataFrame([ids_out.alias("id"), pl.Series("row", np.arange(ids_out.len()))]).join(
+        pl.DataFrame([ids_in.alias("id"), pl.Series("col", np.arange(ids_in.len()))]), on="id")
+    return idx["row"].to_numpy(), idx["col"].to_numpy()
+
+
 def expected_links(log_z, layers):
     """
-    Expected number of links sum_ij z*x_ij / (1 + z*x_ij), with x_ij = x_out_i * x_in_j,
+    Expected number of links sum_{i != j} z*x_ij / (1 + z*x_ij), with x_ij = x_out_i * x_in_j,
     summed over all layers. Evaluated in log space and in row chunks, so that it is
     numerically stable and never materialises more than _CHUNK_ELEMENTS entries at once.
 
     Args:
         log_z (float): Natural logarithm of z.
-        layers (list): List of (log_x_out, log_x_in) numpy arrays, one pair per layer.
+        layers (list): List of (log_x_out, log_x_in, (rows, cols)) per layer, with
+                       (rows, cols) the self-pairs of the layer (see self_pairs).
     """
     total = 0.0
-    for log_out, log_in in layers:
+    for log_out, log_in, (rows, cols) in layers:
         step = max(1, _CHUNK_ELEMENTS // log_in.size)
         for start in range(0, log_out.size, step):
             total += np.sum(expit(log_z + np.add.outer(log_out[start:start + step], log_in)))
+        total -= np.sum(expit(log_z + log_out[rows] + log_in[cols]))
     return total
 
 
 def solve_z(layers, L, xtol=1e-12):
     """
     Finds the z that fixes the expected number of links to L, i.e. solves
-    sum_ij z*x_ij / (1 + z*x_ij) = L.
+    sum_{i != j} z*x_ij / (1 + z*x_ij) = L. Self-pairs are excluded from the sum and from
+    the number of pairs.
 
     The left-hand side is continuous and strictly increasing in log(z), going from 0 to
     the number of pairs, so for 0 < L < n_pairs the solution exists, is unique and is
@@ -191,8 +209,9 @@ def solve_z(layers, L, xtol=1e-12):
     is returned and every pair gets p_ij = 1.
 
     Args:
-        layers (list): List of (x_out, x_in) numpy arrays of strictly positive strengths,
-                       one pair per layer sharing the same z.
+        layers (list): List of (x_out, x_in, (rows, cols)) per layer sharing the same z, with
+                       x_out, x_in numpy arrays of strictly positive strengths and
+                       (rows, cols) the self-pairs of the layer (see self_pairs).
         L (int): Observed number of links in the layers.
         xtol (float): Absolute tolerance on log(z).
 
@@ -200,8 +219,8 @@ def solve_z(layers, L, xtol=1e-12):
         tuple: (z, info) where info is a dict with keys 'n_pairs', 'L', 'expected_L',
                'rel_err_L', 'n_evals', 'status' ('solved' or 'complete').
     """
-    log_layers = [(np.log(x_out), np.log(x_in)) for x_out, x_in in layers]
-    n_pairs = sum(x_out.size * x_in.size for x_out, x_in in layers)
+    log_layers = [(np.log(x_out), np.log(x_in), diag) for x_out, x_in, diag in layers]
+    n_pairs = sum(x_out.size * x_in.size - diag[0].size for x_out, x_in, diag in layers)
     info = {"n_pairs": n_pairs, "L": L}
 
     if L == n_pairs:
@@ -210,8 +229,8 @@ def solve_z(layers, L, xtol=1e-12):
     if not 0 < L < n_pairs:
         raise ValueError(f"L={L} is not achievable with {n_pairs} possible pairs")
 
-    max_log = max(lo.max() + li.max() for lo, li in log_layers)
-    min_log = min(lo.min() + li.min() for lo, li in log_layers)
+    max_log = max(lo.max() + li.max() for lo, li, _ in log_layers)
+    min_log = min(lo.min() + li.min() for lo, li, _ in log_layers)
     # At the lower bound every z*x_ij <= e^-40, at the upper bound every z*x_ij >= e^40.
     lower, upper = -max_log - 40.0, -min_log + 40.0
 
@@ -228,11 +247,17 @@ def solve_z(layers, L, xtol=1e-12):
     return float(np.exp(log_z)), info
 
 
-def link_probabilities(z, x_out, x_in):
-    """Matrix of p_ij = z*x_out_i*x_in_j / (1 + z*x_out_i*x_in_j) (all ones if z is inf)."""
+def link_probabilities(z, x_out, x_in, diag):
+    """
+    Matrix of p_ij = z*x_out_i*x_in_j / (1 + z*x_out_i*x_in_j) (all ones if z is inf),
+    with p_ij = 0 on the self-pairs diag = (rows, cols).
+    """
     if np.isinf(z):
-        return np.ones((x_out.size, x_in.size))
-    return expit(np.log(z) + np.add.outer(np.log(x_out), np.log(x_in)))
+        p_mat = np.ones((x_out.size, x_in.size))
+    else:
+        p_mat = expit(np.log(z) + np.add.outer(np.log(x_out), np.log(x_in)))
+    p_mat[diag] = 0.0
+    return p_mat
 
 
 def ensemble_weights(p_mat, x_out, x_in, w_tot):
@@ -269,8 +294,9 @@ def fitted_sectors(out_dir, prefix):
 
 def write_pair_edgelist(path, ids_out, ids_in, id_names, **matrices):
     """
-    Writes all supplier-customer pairs of a layer, together with any number of
-    (n_out x n_in) matrices flattened into columns, to a Parquet file.
+    Writes all supplier-customer pairs of a layer except self-pairs (same firm on both
+    sides), together with any number of (n_out x n_in) matrices flattened into columns,
+    to a Parquet file.
 
     Args:
         path (Path): Output file.
@@ -284,7 +310,7 @@ def write_pair_edgelist(path, ids_out, ids_in, id_names, **matrices):
         id_names[0]: ids_out.gather(np.repeat(np.arange(n_out), n_in)),
         id_names[1]: ids_in.gather(np.tile(np.arange(n_in), n_out)),
         **{name: mat.ravel() for name, mat in matrices.items()},
-    })
+    }).filter(pl.col(id_names[0]) != pl.col(id_names[1]))
     Path(path).parent.mkdir(parents=True, exist_ok=True)
     df.write_parquet(path)
 

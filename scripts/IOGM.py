@@ -9,8 +9,8 @@ the probability that supplier i is linked to customer j (belonging to sector g_j
 
 where s_out_i is computed on the links of sector p, s_in_j is the total in-strength of j,
 s_{p,g} is the flow from sector p to sector g and s_g^in the total inflow of sector g.
-The candidate customers of sector p are all firms in sectors g with s_{p,g} > 0.
-z is fitted per supplier sector. Ensemble weights are w_ij = s_out_i * x_in_j / (w_tot * p_ij).
+The candidate customers of sector p are all firms in sectors g with s_{p,g} > 0, and
+p_ii = 0 (no self-loops). z is fitted per supplier sector. Ensemble weights are w_ij = s_out_i * x_in_j / (w_tot * p_ij).
 
 See _common.py for the input format (column roles); IOGM also needs 'customer_sector'.
 
@@ -25,7 +25,7 @@ import warnings
 import polars as pl
 
 from _common import (BASE_ROLES, SUPPLIER, CUSTOMER, SUPPLIER_SECTOR, CUSTOMER_SECTOR, WEIGHT,
-                     prepare_edgelist, sector_list, strengths_by_sector, solve_z,
+                     prepare_edgelist, sector_list, strengths_by_sector, self_pairs, solve_z,
                      link_probabilities, ensemble_weights, id_column_names, prob_edgelist_path,
                      write_pair_edgelist, run_parallel, sample_ensemble)
 
@@ -52,8 +52,9 @@ def IO_pij_sector(p, ids_out, s_out, ids_in, x_in, L, out_dir, id_names, weights
               Output file: '{out_dir}/IOGM_prob_edgelist_{p}.parquet' with the supplier and
               customer ID columns, 'p_ij' (and 'w_ij').
     """
-    z, info = solve_z([(s_out, x_in)], L)
-    p_mat = link_probabilities(z, s_out, x_in)
+    diag = self_pairs(ids_out, ids_in)
+    z, info = solve_z([(s_out, x_in, diag)], L)
+    p_mat = link_probabilities(z, s_out, x_in, diag)
     columns = {"p_ij": p_mat}
     if weights:
         columns["w_ij"] = ensemble_weights(p_mat, s_out, x_in, s_out.sum())
@@ -100,8 +101,7 @@ def IO_scGM(edge_df, columns, out_dir="IOGM_output", weights=True, n_jobs=-1):
         polars.DataFrame: Fit report, one row per sector, also saved as
                           '{out_dir}/IOGM_fit_report.csv'.
     """
-    edge_df = prepare_edgelist(edge_df, columns, roles=(*BASE_ROLES, CUSTOMER_SECTOR),
-                               unique_sector_of=((CUSTOMER, CUSTOMER_SECTOR),))
+    edge_df = prepare_edgelist(edge_df, columns, roles=(*BASE_ROLES, CUSTOMER_SECTOR))
     sectors = sector_list(edge_df)
     id_names = id_column_names(columns)
     out_dir = Path(out_dir)
